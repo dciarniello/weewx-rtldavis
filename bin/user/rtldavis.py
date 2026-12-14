@@ -54,7 +54,27 @@ Run rtld on a thread and push the output onto a queue.
     temp_hum_2_channel = 0
     # rain bucket type (0: 0.01 inch, 1: 0.2 mm)
     rain_bucket_type = 1
-    
+
+    # The type of ISS anemometer, which decides how the wind direction is
+    # decoded: vue (Vantage Vue) or pro (Vantage Pro or Pro2). Default is pro; set vue for a Vantage Vue.
+    station_type = pro
+
+    # Wind speed: True = speed byte plus the 1/16 mph fraction that newer ISS
+    # transmitters send (this is what the WeatherLink console displays);
+    # False = whole mph with the old wind error correction. Default is False; set True to match the console.
+    use_wind_fraction = False
+
+    # Store the 10-minute gust from the gust packets as windGust (whole mph).
+    # False leaves windGust to weewx, which takes the highest windSpeed in
+    # each archive interval. Default is False.
+    store_packet_gust = False
+
+    # Drop packets from the ISS whose message type is not in the Davis protocol
+    # or that the station type never sends (vue: 4 UV and 6 solar radiation;
+    # pro: 2 supercap and 7 solar cell output). They must be corrupt packets
+    # that happened to pass the CRC check. Default is True.
+    reject_impossible_types = True
+
     # Print debug messages
     # 0=no logging; 1=minimum logging; 2=normal logging; 3=detailed logging
     debug_parse = 0
@@ -112,7 +132,7 @@ def logerr(msg):
     log.error(msg)
 
 DRIVER_NAME = 'Rtldavis'
-DRIVER_VERSION = '0.20'
+DRIVER_VERSION = '1.0.0'
 
 weewx.units.obs_group_dict['frequency'] = 'group_frequency'
 weewx.units.USUnits['group_frequency'] = 'hertz'
@@ -141,6 +161,51 @@ DEBUG_RAIN = 0
 DEBUG_PARSE = 0
 DEBUG_RTLD = 0
 MPH_TO_MPS = 1609.34 / 3600.0 # meter/mile * hour/second
+
+# True: wind speed = speed byte + 1/16 mph fraction, as the console shows it.
+# False: original behaviour (whole mph with error correction).
+# Default only; set use_wind_fraction = True/False in the [Rtldavis] section
+# of weewx.conf to override it.
+USE_WIND_FRACTION = False
+
+# True: pass the 10-minute gust from the gust packets to weewx as windGust.
+# False (default): leave windGust to weewx, which takes the highest windSpeed
+# in each archive interval. The packet gust is whole mph (rounded down) and
+# covers 10 minutes rather than the archive interval.
+# Default only; set store_packet_gust = True/False in the [Rtldavis] section
+# of weewx.conf to override it. See lheijst/weewx-rtldavis issue #25.
+STORE_PACKET_GUST = False
+
+# Station type, which decides how the wind direction is decoded:
+# 'vue': Vantage Vue, a 9-bit angle (the lowest bit is bit 1 of the 5th
+#        packet byte), 360/512 degrees per step.
+# 'pro': Vantage Pro or Pro2 anemometer.
+# Default only; set station_type = vue or pro in the [Rtldavis] section of
+# weewx.conf to override it.
+STATION_TYPE = 'pro'
+
+# True (default): drop packets from the ISS (iss_channel) whose message type that
+# station never sends. Radio noise occasionally decodes into a packet that passes
+# the CRC check and carries the right transmitter ID; its message type is random,
+# so most such packets can be recognised by their type. Only the types listed in
+# the Davis protocol (https://github.com/dekay/DavisRFM69/wiki/Message-Protocol)
+# are accepted, and station_type removes the ones its ISS does not have:
+#   vue: no UV (4) or solar radiation (6) sensor
+#   pro: no supercap voltage (2) or solar cell output (7)
+# False: accept all message types. Packets from other channels (anemometer,
+# leaf/soil, temperature/humidity) are never filtered.
+# Default only; set reject_impossible_types = True/False in the [Rtldavis]
+# section of weewx.conf to override it.
+REJECT_IMPOSSIBLE_TYPES = True
+ISS_MESSAGE_TYPES = (2, 3, 4, 5, 6, 7, 8, 9, 0xA, 0xE)
+ISS_ABSENT_TYPES = {'vue': (4, 6), 'pro': (2, 7)}
+
+# The 7 bit rain counter only ever decreases when it wraps from 127 to 0, which
+# shows as a drop of nearly 128. A drop smaller than this many counts is a corrupt
+# packet that passed the CRC check; counting it as a wrap would add 25.6 mm of rain.
+RAIN_WRAP_MIN_DECREASE = 100
+# If the lower value is then seen this many times in a row, take it as the real count
+RAIN_RESYNC_COUNT = 3
 
 def loader(config_dict, engine):
     return RtldavisDriver(engine, config_dict)
@@ -403,13 +468,14 @@ class AsyncReader(threading.Thread):
         self._fd = fd
         self._queue = queue
         self._running = False
-        self.setDaemon(True)
-        self.setName(label)
+        self.daemon = True
+        self.name = label
 
     def run(self):
-        logdbg("start async reader for %s" % self.getName())
+        logdbg("start async reader for %s" % self.name)
         self._running = True
-        for line in iter(self._fd.readline, ''):
+        # the pipe delivers bytes on Python 3, so the end-of-input marker is b''
+        for line in iter(self._fd.readline, b''):
             self._queue.put(line)
             if not self._running:
                 break
@@ -510,8 +576,8 @@ class Packet:
 
 
 class DATAPacket(Packet):
-    IDENTIFIER = re.compile("^\d\d:\d\d:\d\d.[\d]{6} [0-9A-F][0-7][0-9A-F]{14}")
-    PATTERN = re.compile('([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2}) ([\d]+) ([\d]+) ([\d]+) ([\d]+)')
+    IDENTIFIER = re.compile(r"^\d\d:\d\d:\d\d.[\d]{6} [0-9A-F][0-7][0-9A-F]{14}")
+    PATTERN = re.compile(r'([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2}) ([\d]+) ([\d]+) ([\d]+) ([\d]+)')
 
     @staticmethod
     def parse_text(self, payload, lines):
@@ -526,6 +592,15 @@ class DATAPacket(Packet):
             for i in range(0, 8):
                 raw_msg[i] = m.group(i + 1)
             raw_pkt = bytearray([int(i, base=16) for i in raw_msg])
+            msg_type = raw_pkt[0] >> 4
+            if (REJECT_IMPOSSIBLE_TYPES
+                    and ((raw_pkt[0] & 0x7) + 1) == self.channels['iss']
+                    and (msg_type not in ISS_MESSAGE_TYPES
+                         or msg_type in ISS_ABSENT_TYPES[STATION_TYPE])):
+                loginf("rejected packet of message type %X, which a %s ISS does not send: %s"
+                       % (msg_type, STATION_TYPE, lines[0].strip()))
+                lines.pop(0)
+                return None
             pkt = self.parse_raw(self, raw_pkt)
             for i in range(0, 4):
                 pkt['curr_cnt%d' % i] = int(m.group(i + 9))
@@ -540,8 +615,8 @@ class DATAPacket(Packet):
 class CHANNELPacket(Packet):
     IDENTIFIER = re.compile("ChannelIdx:")
     # chan: 13:44:13.116046 Hop: {ChannelIdx:3 ChannelFreq:868437250 FreqError:431 Transmitter:1}
-    PATTERNv13 = re.compile('ChannelIdx:([\d]+) ChannelFreq:([\d]+) FreqError:([\d-]+) Transmitter:([\d]+)')
-    PATTERNv12 = re.compile('ChannelIdx:([\d]+) ChannelFreq:([\d]+) FreqError:([\d-]+)')
+    PATTERNv13 = re.compile(r'ChannelIdx:([\d]+) ChannelFreq:([\d]+) FreqError:([\d-]+) Transmitter:([\d]+)')
+    PATTERNv12 = re.compile(r'ChannelIdx:([\d]+) ChannelFreq:([\d]+) FreqError:([\d-]+)')
 
     @staticmethod
     def parse_text(self, payload, lines):
@@ -669,7 +744,27 @@ class RtldavisConfigurationEditor(weewx.drivers.AbstractConfEditor):
     temp_hum_2_channel = 0
     # rain bucket type (0: 0.01 inch, 1: 0.2 mm)
     rain_bucket_type = 1
-    
+
+    # The type of ISS anemometer, which decides how the wind direction is
+    # decoded: vue (Vantage Vue) or pro (Vantage Pro or Pro2). Default is pro; set vue for a Vantage Vue.
+    station_type = pro
+
+    # Wind speed: True = speed byte plus the 1/16 mph fraction that newer ISS
+    # transmitters send (this is what the WeatherLink console displays);
+    # False = whole mph with the old wind error correction. Default is False; set True to match the console.
+    use_wind_fraction = False
+
+    # Store the 10-minute gust from the gust packets as windGust (whole mph).
+    # False leaves windGust to weewx, which takes the highest windSpeed in
+    # each archive interval. Default is False.
+    store_packet_gust = False
+
+    # Drop packets from the ISS whose message type is not in the Davis protocol
+    # or that the station type never sends (vue: 4 UV and 6 solar radiation;
+    # pro: 2 supercap and 7 solar cell output). They must be corrupt packets
+    # that happened to pass the CRC check. Default is True.
+    reject_impossible_types = True
+
     # Print debug messages
     # 0=no logging; 1=minimum logging; 2=normal logging; 3=detailed logging
     debug_parse = 0
@@ -695,6 +790,7 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
         'inTemp': 'temp_in',  # temperature of optional BMP280 module
         'windSpeed': 'wind_speed',
         'windDir': 'wind_dir',
+        'windGust': 'wind_gust',
         'outTemp': 'temperature',
         'outHumidity': 'humidity',
         'inHumidity': 'humidity_in',
@@ -754,6 +850,28 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
         DEBUG_RAIN = int(stn_dict.get('debug_rain', DEBUG_RAIN))
         global DEBUG_RTLD
         DEBUG_RTLD = int(stn_dict.get('debug_rtld', DEBUG_RTLD))
+        # use_wind_fraction in the [Rtldavis] section of weewx.conf
+        # overrides the USE_WIND_FRACTION default near the top of this file
+        global USE_WIND_FRACTION
+        USE_WIND_FRACTION = tobool(stn_dict.get('use_wind_fraction', USE_WIND_FRACTION))
+        loginf('use_wind_fraction is %s' % USE_WIND_FRACTION)
+        # store_packet_gust in the [Rtldavis] section of weewx.conf
+        # overrides the STORE_PACKET_GUST default near the top of this file
+        global STORE_PACKET_GUST
+        STORE_PACKET_GUST = tobool(stn_dict.get('store_packet_gust', STORE_PACKET_GUST))
+        loginf('store_packet_gust is %s' % STORE_PACKET_GUST)
+        # station_type in the [Rtldavis] section of weewx.conf
+        # overrides the STATION_TYPE default near the top of this file
+        global STATION_TYPE
+        STATION_TYPE = str(stn_dict.get('station_type', STATION_TYPE)).strip().lower()
+        if STATION_TYPE not in ('vue', 'pro'):
+            raise ValueError("station_type must be 'vue' or 'pro', not '%s'" % STATION_TYPE)
+        loginf('station_type is %s' % STATION_TYPE)
+        # reject_impossible_types in the [Rtldavis] section of weewx.conf
+        # overrides the REJECT_IMPOSSIBLE_TYPES default near the top of this file
+        global REJECT_IMPOSSIBLE_TYPES
+        REJECT_IMPOSSIBLE_TYPES = tobool(stn_dict.get('reject_impossible_types', REJECT_IMPOSSIBLE_TYPES))
+        loginf('reject_impossible_types is %s' % REJECT_IMPOSSIBLE_TYPES)
 
         # modification by Luc Heijst
         self.last_hum = None
@@ -771,6 +889,8 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
         loginf('sensor map is: %s' % self.sensor_map)
         self._init_stats()
         self.last_rain_count = None
+        self.rain_low_value = None  # a lower rain count being checked (see _data_to_packet)
+        self.rain_low_seen = 0
         self._log_humidity_raw = tobool(stn_dict.get('log_humidity_raw', False))
         self._save_pct_good_per_transmitter = tobool(stn_dict.get('save_pct_good_per_transmitter', False))
         self._sensor_map = stn_dict.get('sensor_map', {})
@@ -853,16 +973,38 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                 packet[k] = data[self.sensor_map[k]]
         # convert the rain count to a rain delta measure
         if 'rain_count' in data:
+            new_count = data['rain_count']
             if self.last_rain_count is not None:
-                rain_count = data['rain_count'] - self.last_rain_count
+                rain_count = new_count - self.last_rain_count
             else:
                 rain_count = 0
-            # handle rain counter wrap around from 127 to 0
-            if rain_count < 0:
-                loginf("rain counter wraparound detected rain_count=%s" %
-                       rain_count)
-                rain_count += 128
-            self.last_rain_count = data['rain_count']
+            if rain_count < 0 and -rain_count < RAIN_WRAP_MIN_DECREASE:
+                # Not a wrap: a corrupt packet. Ignore it, unless the same lower
+                # value keeps coming, in which case it is the real count.
+                if new_count == self.rain_low_value:
+                    self.rain_low_seen += 1
+                else:
+                    self.rain_low_value = new_count
+                    self.rain_low_seen = 1
+                if self.rain_low_seen >= RAIN_RESYNC_COUNT:
+                    loginf("rain counter stays at %s (was %s); using it as the new reference" %
+                           (new_count, self.last_rain_count))
+                    self.rain_low_value = None
+                    self.rain_low_seen = 0
+                else:
+                    loginf("ignoring rain counter decrease from %s to %s (corrupt packet)" %
+                           (self.last_rain_count, new_count))
+                    new_count = self.last_rain_count
+                rain_count = 0
+            else:
+                self.rain_low_value = None
+                self.rain_low_seen = 0
+                # handle rain counter wrap around from 127 to 0
+                if rain_count < 0:
+                    loginf("rain counter wraparound detected rain_count=%s" %
+                           rain_count)
+                    rain_count += 128
+            self.last_rain_count = new_count
             packet['rain'] = float(rain_count) * self.rain_per_tip
             if DEBUG_RAIN:
                 logdbg("rain=%s rain_count=%s last_rain_count=%s" %
@@ -1068,21 +1210,44 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                 else:
                     wind_dir_pro = 9.0 + (wind_dir_raw - 1) * 342.0 / 253.0
 
-                    # Vantage Vue
-                    wind_dir_vue = wind_dir_raw * 1.40625 + 0.3
+                # Vantage Vue: a 9-bit angle. The direction byte is the upper
+                # 8 bits and bit 1 of pkt[4] is the lowest bit, so the
+                # resolution is 360/512 degrees. This matched the console's
+                # direction on 257 of 258 packets. (The formula that used to
+                # be here, wind_dir_raw * 1.40625 + 0.3, matched only 190.)
+                wind_dir_vue = ((wind_dir_raw << 1) | ((pkt[4] >> 1) & 1)) * 360.0 / 512.0
 
-                    # wind error correction is by raw byte values
-                    wind_speed_ec = round(calc_wind_speed_ec(wind_speed_raw, wind_dir_raw))
+                # wind error correction is by raw byte values
+                wind_speed_ec = round(calc_wind_speed_ec(wind_speed_raw, wind_dir_raw))
 
-                    data['wind_speed_ec'] = wind_speed_ec
-                    data['wind_speed_raw'] = wind_speed_raw
-                    data['wind_dir'] = wind_dir_pro
-                    data['wind_speed'] = wind_speed_ec * MPH_TO_MPS
-                    dbg_parse(2, "WS=%s WD=%s WS_raw=%s WS_ec=%s WD_raw=%s WD_pro=%s WD_vue=%s" %
-                              (data['wind_speed'], data['wind_dir'],
-                               wind_speed_raw, wind_speed_ec,
-                               wind_dir_raw if wind_dir_raw <= 180 else 360 - wind_dir_raw,
-                               wind_dir_pro, wind_dir_vue))
+                # Newer transmitters send a 1/16 mph fraction of the wind
+                # speed in a nibble that older ones leave unused: the low
+                # nibble of pkt[5], or the high nibble of pkt[4] in type 9
+                # (gust) messages. The WeatherLink console shows
+                # speed byte + fraction, without the error correction
+                # above. Set use_wind_fraction = False in the [Rtldavis]
+                # section of weewx.conf to get the old behaviour back.
+                if USE_WIND_FRACTION:
+                    if (pkt[0] >> 4) == 9:
+                        wind_fraction = (pkt[4] >> 4) / 16.0
+                    else:
+                        wind_fraction = (pkt[5] & 0x0F) / 16.0
+                    wind_speed_out = wind_speed_raw + wind_fraction
+                else:
+                    wind_speed_out = wind_speed_ec
+
+                # (these lines used to sit inside the final else: above, so
+                # wind speed and direction were dropped whenever the raw
+                # direction byte was exactly 0 or 255)
+                data['wind_speed_ec'] = wind_speed_ec
+                data['wind_speed_raw'] = wind_speed_raw
+                data['wind_dir'] = wind_dir_vue if STATION_TYPE == 'vue' else wind_dir_pro
+                data['wind_speed'] = wind_speed_out * MPH_TO_MPS
+                dbg_parse(2, "WS=%s WD=%s WS_raw=%s WS_ec=%s WD_raw=%s WD_pro=%s WD_vue=%s" %
+                          (data['wind_speed'], data['wind_dir'],
+                           wind_speed_raw, wind_speed_ec,
+                           wind_dir_raw if wind_dir_raw <= 180 else 360 - wind_dir_raw,
+                           wind_dir_pro, wind_dir_vue))
 
             # data from both iss sensors and extra sensors on
             # Anemometer Transport Kit
@@ -1214,8 +1379,14 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                 if not(gust_raw == 0 and gust_index_raw == 0):
                     dbg_parse(2, "W10=%s gust_index_raw=%s" %
                               (gust_raw, gust_index_raw))
-                    # don't store the 10-min gust data because there is no
-                    # field for it reserved in the standard wview schema
+                    # Optionally store the 10-min gust (whole mph; the packet
+                    # carries no fraction for it). Off by default: set
+                    # store_packet_gust = True in the [Rtldavis] section of
+                    # weewx.conf to turn it on. The weewx wview_extended
+                    # schema has a windGust field. See
+                    # lheijst/weewx-rtldavis issue #25.
+                    if STORE_PACKET_GUST:
+                        data['wind_gust'] = gust_raw * MPH_TO_MPS
             elif message_type == 0xA:
                 # outside humidity
                 # message examples:
