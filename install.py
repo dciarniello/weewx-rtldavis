@@ -2,7 +2,12 @@
 # Copyright 2019 Matthew Wall and Luc Heijst
 # Distributed under the terms of the GNU Public License (GPLv3)
 
-from setup import ExtensionInstaller
+try:
+    # weewx 5
+    from weecfg.extension import ExtensionInstaller
+except ImportError:
+    # weewx 4
+    from setup import ExtensionInstaller
 
 def loader():
     return RtldavisInstaller()
@@ -10,12 +15,12 @@ def loader():
 class RtldavisInstaller(ExtensionInstaller):
     def __init__(self):
         super(RtldavisInstaller, self).__init__(
-            version="0.8",
+            version="1.0.0",
             name='rtldavis',
             description='Capture data from rtldavis',
             author="Luc Heijst",
             author_email="lheijst@gmail.com",
-            files=[('bin/user', 
-                   ['bin/user/rtldavis.py'])
-			]
+            files=[('bin/user',
+                    ['bin/user/rtldavis.py'])
+                   ]
         )
